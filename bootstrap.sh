@@ -483,7 +483,7 @@ chmod 600 "$HOME/.ssh/config"
 # the private key stays on this host; WITH_SSH_GITHUB=1 adds the public key to GitHub once
 SSH_KEY_TITLE="${TS_HOSTNAME:-$(hostname -s)}"
 if [[ $WITH_SSH_GITHUB == 1 ]] && has gh && env -u GH_TOKEN -u GITHUB_TOKEN gh auth status --hostname github.com >/dev/null 2>&1; then
-  if env -u GH_TOKEN -u GITHUB_TOKEN GH_HOST=github.com gh api user/keys --paginate --jq '.[].key' 2>/dev/null | grep -qxF "$(awk '{print $1" "$2}' "$HOME/.ssh/id_ed25519.pub")"; then ok "ssh key already on GitHub"
+  if env -u GH_TOKEN -u GITHUB_TOKEN GH_HOST=github.com gh api user/keys --paginate --jq '.[].key' 2>/dev/null | grep -xF "$(awk '{print $1" "$2}' "$HOME/.ssh/id_ed25519.pub")" >/dev/null; then ok "ssh key already on GitHub"
   elif env -u GH_TOKEN -u GITHUB_TOKEN GH_HOST=github.com gh ssh-key add "$HOME/.ssh/id_ed25519.pub" --title "$SSH_KEY_TITLE" --type authentication >/dev/null 2>&1; then ok "ssh key added to GitHub as $SSH_KEY_TITLE"
   else warn "could not add the ssh key to GitHub (token needs admin:public_key)"; fi
 else
