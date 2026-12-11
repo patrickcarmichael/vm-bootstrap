@@ -9,12 +9,14 @@
 # MOSHI_TOKEN      used as-is if already set; 1Password is skipped
 # BOOTSTRAP_REF    branch or tag of bootstrap.sh to run (default: main)
 #
-# The token and every VAR=value go to the VM over ssh stdin, never in either machine's argv.
+# The token and every VAR=value go to the VM over ssh stdin, never in ssh's argv.
+# On the VM, `moshi-hook pair` takes the token only as --token, so it is in that
+# process's argv for the few seconds pairing runs.
 # Without `op` or the item, bootstrap still runs and leaves moshi-hook unpaired.
 set -euo pipefail
 
 host=${1:-}
-[[ -n $host && $host != -* ]] || { sed -n '2,13p' "$0"; exit 2; }
+[[ -n $host && $host != -* ]] || { sed -n '2,15p' "$0"; exit 2; }
 shift
 for kv in "$@"; do
   [[ $kv =~ ^[A-Z][A-Z0-9_]*= ]] || { echo "bootstrap-remote: expected VAR=value, got: $kv" >&2; exit 2; }
