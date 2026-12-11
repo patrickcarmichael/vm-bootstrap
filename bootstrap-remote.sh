@@ -9,7 +9,7 @@
 # MOSHI_TOKEN      used as-is if already set; 1Password is skipped
 # BOOTSTRAP_REF    branch or tag of bootstrap.sh to run (default: main)
 #
-# The token goes to the VM over ssh stdin, so it is not in either machine's argv.
+# The token and every VAR=value go to the VM over ssh stdin, never in either machine's argv.
 # Without `op` or the item, bootstrap still runs and leaves moshi-hook unpaired.
 set -euo pipefail
 
@@ -32,9 +32,16 @@ if [[ -z $token ]]; then
 fi
 
 url="https://raw.githubusercontent.com/patrickcarmichael/vm-bootstrap/${BOOTSTRAP_REF:-main}/bootstrap.sh"
-envs=""
-(( $# )) && envs=$(printf '%q ' "$@")
-# Remote side: first stdin line is the token; the script itself is downloaded to a temp file.
-remote="IFS= read -r MOSHI_TOKEN || true; export MOSHI_TOKEN
-f=\$(mktemp) && curl -fsSL $(printf '%q' "$url") -o \"\$f\" && env $envs bash \"\$f\" </dev/null; rc=\$?; rm -f \"\$f\"; exit \$rc"
-printf '%s\n' "$token" | ssh "$host" "$remote"
+# Single-quote a value for any POSIX sh on the far side.
+sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+# Every value (token and VAR=value args) goes over ssh stdin as a sourced env file,
+# so none of them is in the remote command line or either machine's argv.
+{
+  printf 'MOSHI_TOKEN=%s\n' "$(sq "$token")"
+  for kv in "$@"; do printf '%s=%s\n' "${kv%%=*}" "$(sq "${kv#*=}")"; done
+} | ssh "$host" 'set -a; . /dev/stdin; set +a
+f=$(mktemp) || exit 1
+if command -v curl >/dev/null 2>&1; then curl -fsSL "'"$url"'" -o "$f"
+elif command -v wget >/dev/null 2>&1; then wget -qO "$f" "'"$url"'"
+else echo "bootstrap-remote: need curl or wget on the host" >&2; false; fi &&
+bash "$f" </dev/null; rc=$?; rm -f "$f"; exit $rc'
