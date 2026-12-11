@@ -281,13 +281,16 @@ fi
 # then (re)start moshi-hook's own user service. MOSHI_TOKEN is never printed.
 if [[ $WITH_MOSHI == 1 ]]; then
   info "moshi-hook"
-  # `systemctl --user` needs the user bus; cloud-init / sudo sessions may not have it.
-  if [[ -z ${XDG_RUNTIME_DIR:-} && -d /run/user/$(id -u) ]]; then
-    XDG_RUNTIME_DIR="/run/user/$(id -u)"
-    export XDG_RUNTIME_DIR
+  # Lingering starts the user manager without a login; `systemctl --user` then needs
+  # XDG_RUNTIME_DIR, which cloud-init / sudo sessions may lack. Wait briefly for it.
+  $SUDO loginctl enable-linger "$USER" >/dev/null 2>&1 || true
+  moshi_rt="/run/user/$(id -u)"
+  if [[ -z ${XDG_RUNTIME_DIR:-} ]]; then
+    for _ in 1 2 3 4 5 6 7 8 9 10; do [[ -d $moshi_rt ]] && break; sleep 1; done
+    if [[ -d $moshi_rt ]]; then XDG_RUNTIME_DIR=$moshi_rt; export XDG_RUNTIME_DIR; fi
   fi
-  # the service is started below, after pairing, so skip the installer's own
-  has moshi-hook || { curl -fsSL https://getmoshi.app/install.sh | MOSHI_HOOK_SKIP_SERVICE=1 sh >/dev/null && ok "moshi-hook installed" || warn "moshi-hook install failed"; }
+  # bounded so a stalled download can't hang bootstrap; the service starts below, after pairing
+  has moshi-hook || { timeout -k 10 300 bash -c 'set -o pipefail; curl -fsSL --max-time 60 https://getmoshi.app/install.sh | MOSHI_HOOK_SKIP_SERVICE=1 sh' >/dev/null && ok "moshi-hook installed" || warn "moshi-hook install failed"; }
   export PATH="$HOME/.local/bin:$PATH"; hash -r
   if has moshi-hook; then
     if moshi-hook status --json 2>/dev/null | grep -Eq '"paired": *true'; then
@@ -298,9 +301,9 @@ if [[ $WITH_MOSHI == 1 ]]; then
       todo 'Pair Moshi: `moshi-hook pair --token <Moshi > Settings > Integrations> --store file` then `moshi-hook service restart`'
     fi
     moshi-hook install >/dev/null 2>&1 && ok "moshi-hook: agent hooks written" || warn "moshi-hook install (hooks) failed -- rerun after agents are logged in"
-    $SUDO loginctl enable-linger "$USER" >/dev/null 2>&1 || true
-    if moshi-hook service restart >/dev/null 2>&1 || moshi-hook service install >/dev/null 2>&1; then
-      ok "moshi-hook.service (user, lingering)"
+    # `service install` writes + enables moshi's own unit (start at boot); `restart` picks up a new pairing
+    if moshi-hook service install >/dev/null 2>&1 && moshi-hook service restart >/dev/null 2>&1; then
+      ok "moshi-hook.service (user, enabled, lingering)"
     else
       warn "moshi-hook.service not started (no user systemd?) -- run: moshi-hook service install"
     fi
