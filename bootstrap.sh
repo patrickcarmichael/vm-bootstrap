@@ -128,7 +128,7 @@ if [[ $EUID -eq 0 && "$USER" != "$BOOTSTRAP_USER" ]]; then
   else curl -fsSL "${BOOTSTRAP_URL:-https://raw.githubusercontent.com/patrickcarmichael/vm-bootstrap/main/bootstrap.sh}" -o "$H/bootstrap.sh"; fi
   chown "$BOOTSTRAP_USER:$BOOTSTRAP_USER" "$H/bootstrap.sh"
   info "re-running as $BOOTSTRAP_USER"
-  exec sudo -u "$BOOTSTRAP_USER" -H --preserve-env=BOOTSTRAP_USER,GITHUB_USER,WITH_TAILSCALE,WITH_CLOUDFLARED,WITH_HERDR,WITH_AGENTS,WITH_ZSH,WITH_DOCKER,WITH_WRANGLER,WITH_UFW,WITH_SWAP,SWAP_GB,HOSTNAME_NEW,TZ_NEW,GIT_NAME,GIT_EMAIL,DOTFILES_REPO,TS_AUTHKEY,CF_TUNNEL_TOKEN,MOSHI_TOKEN,WITH_MOSHI,SSH_PORT \
+  exec sudo -u "$BOOTSTRAP_USER" -H --preserve-env=BOOTSTRAP_USER,GITHUB_USER,WITH_TAILSCALE,WITH_CLOUDFLARED,WITH_HERDR,WITH_AGENTS,WITH_ZSH,WITH_DOCKER,WITH_WRANGLER,WITH_UFW,WITH_SWAP,SWAP_GB,HOSTNAME_NEW,TZ_NEW,GIT_NAME,GIT_EMAIL,DOTFILES_REPO,TS_AUTHKEY,CF_TUNNEL_TOKEN,MOSHI_TOKEN,WITH_MOSHI,OP_CONNECT_URL,MOSHI_TOKEN_VAULT,MOSHI_TOKEN_ITEM,MOSHI_TOKEN_FIELD,SSH_PORT \
     bash "$H/bootstrap.sh"
 fi
 
@@ -279,6 +279,38 @@ fi
 # ---------- moshi-hook (Moshi iOS: Live Activity + approvals for Claude/Codex) ----------
 # Idempotent: install if missing, pair only when not already paired, rewrite hooks,
 # then (re)start moshi-hook's own user service. MOSHI_TOKEN is never printed.
+# On an exe.dev VM attached to the fleet's 1Password Connect integration, the token
+# can come from there (Agent vault, item "Moshi pairing token", field "credential"),
+# so no other machine has to be online. Prints the token or nothing.
+moshi_connect_token() {
+  has python3 || return 1
+  python3 - 2>/dev/null <<'PY'
+import json, os, sys, urllib.parse, urllib.request
+base = os.environ.get("OP_CONNECT_URL", "https://onepassword.int.exe.xyz").rstrip("/") + "/v1"
+vault = os.environ.get("MOSHI_TOKEN_VAULT", "Agent")
+item = os.environ.get("MOSHI_TOKEN_ITEM", "Moshi pairing token")
+field = os.environ.get("MOSHI_TOKEN_FIELD", "credential").lower()
+q = urllib.parse.quote
+def get(path, **query):
+    url = base + path + ("?" + urllib.parse.urlencode(query) if query else "")
+    with urllib.request.urlopen(url, timeout=15) as r:
+        return json.load(r)
+try:
+    vaults = [v for v in get("/vaults", filter='name eq "%s"' % vault) if v.get("name") == vault]
+    if not vaults: sys.exit(1)
+    vid = vaults[0]["id"]
+    items = [i for i in get("/vaults/%s/items" % q(vid), filter='title eq "%s"' % item) if i.get("title") == item]
+    if not items: sys.exit(1)
+    fields = get("/vaults/%s/items/%s" % (q(vid), q(items[0]["id"]))).get("fields") or []
+except Exception:
+    sys.exit(1)
+pick = [f for f in fields if f.get("value") and (str(f.get("label", "")).lower() == field or str(f.get("id", "")).lower() == field)]
+pick = pick or [f for f in fields if f.get("value") and (f.get("purpose") == "PASSWORD" or f.get("type") == "CONCEALED")]
+if not pick: sys.exit(1)
+sys.stdout.write(pick[0]["value"])
+PY
+}
+
 if [[ $WITH_MOSHI == 1 ]]; then
   info "moshi-hook"
   # Lingering starts the user manager without a login; `systemctl --user` then needs
@@ -295,10 +327,15 @@ if [[ $WITH_MOSHI == 1 ]]; then
   if has moshi-hook; then
     if moshi-hook status --json 2>/dev/null | grep -Eq '"paired": *true'; then
       ok "moshi-hook already paired"
-    elif [[ -n $MOSHI_TOKEN ]]; then
-      moshi-hook pair --token "$MOSHI_TOKEN" --store file >/dev/null 2>&1 && ok "moshi-hook paired" || warn "moshi-hook pair failed (token used or expired? get a new one in Moshi > Settings > Integrations)"
+    elif [[ -n $MOSHI_TOKEN ]] || { MOSHI_TOKEN=$(moshi_connect_token) && [[ -n $MOSHI_TOKEN ]]; }; then
+      if moshi-hook pair --token "$MOSHI_TOKEN" --store file >/dev/null 2>&1; then
+        ok "moshi-hook paired"
+      else
+        warn "moshi-hook pair failed (token used or expired? get a new one in Moshi > Settings > Integrations)"
+        todo 'Pair Moshi: the saved token was refused; put a new one in "Moshi pairing token" (1Password Agent vault) and rerun, or `moshi-hook pair --token <new token> --store file` then `moshi-hook service restart`'
+      fi
     else
-      todo 'Pair Moshi: `moshi-hook pair --token <Moshi > Settings > Integrations> --store file` then `moshi-hook service restart`'
+      todo 'Pair Moshi: save the token as "Moshi pairing token" in the 1Password Agent vault and rerun (exe.dev), or `moshi-hook pair --token <Moshi > Settings > Integrations> --store file` then `moshi-hook service restart`'
     fi
     moshi-hook install >/dev/null 2>&1 && ok "moshi-hook: agent hooks written" || warn "moshi-hook install (hooks) failed -- rerun after agents are logged in"
     # `service install` writes + enables moshi's own unit (start at boot); `restart` picks up a new pairing
