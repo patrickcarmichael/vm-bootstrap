@@ -17,6 +17,17 @@ Pin to a known-good release instead of `main` for anything automated:
 curl -fsSL https://raw.githubusercontent.com/patrickcarmichael/vm-bootstrap/v2/bootstrap.sh
 ```
 
+### Moshi pairing
+
+Pass the pairing token (Moshi app > Settings > Integrations) as an env var. It is
+never written to the repo, the log or `~/bootstrap-todo.md`; keep it in 1Password:
+
+```bash
+MOSHI_TOKEN="$(op read 'op://<vault>/Moshi pairing token/credential')" bash bootstrap.sh
+```
+
+Re-runs skip pairing when `moshi-hook status` already shows the host paired.
+
 ## Re-run later (as patrick)
 
 ```bash
@@ -35,7 +46,7 @@ Safe to repeat -- every step is guarded.
 | Agents | Claude Code (native installer), `@openai/codex` via mise (`WITH_AGENTS=1`) |
 | Net | Tailscale (`TS_AUTHKEY` → `tailscale up --ssh`), cloudflared (`CF_TUNNEL_TOKEN` → systemd service), optional wrangler |
 | Shell | mise/atuin/zoxide/starship wired into `.bashrc` + `.zshrc`, `chsh` → zsh, git + delta config, `micro` as `$EDITOR` |
-| Mobile | tmux tuned for Moshi/Blink: `C-a` prefix, mouse, Alt-arrow panes, Alt-number windows, auto-attach session `main` on ssh/mosh (`NO_TMUX=1` to skip), tpm + resurrect/continuum; `moshi-hook` daemon as a lingering user service (`MOSHI_TOKEN` pairs it) |
+| Mobile | tmux tuned for Moshi/Blink: `C-a` prefix, mouse, Alt-arrow panes, Alt-number windows, auto-attach session `main` on ssh/mosh (`NO_TMUX=1` to skip), tpm + resurrect/continuum; `moshi-hook` (installed, agent hooks written, its own lingering user service; `MOSHI_TOKEN` pairs it once, `WITH_MOSHI=0` skips) |
 | Keys | `ssh-import-id gh:<user>` for authorized_keys; generates `~/.ssh/id_ed25519` for the user |
 | Todo | writes `~/bootstrap-todo.md` with the remaining manual steps (logins, pairing, key upload) + a tmux cheat sheet |
 | Log | `~/bootstrap-<timestamp>.log` |

@@ -277,34 +277,30 @@ if [[ $WITH_AGENTS == 1 ]]; then
 fi
 
 # ---------- moshi-hook (Moshi iOS: Live Activity + approvals for Claude/Codex) ----------
+# Idempotent: install if missing, pair only when not already paired, rewrite hooks,
+# then (re)start moshi-hook's own user service. MOSHI_TOKEN is never printed.
 if [[ $WITH_MOSHI == 1 ]]; then
   info "moshi-hook"
-  has moshi-hook || { curl -fsSL https://getmoshi.app/install.sh | sh && ok "moshi-hook installed" || warn "moshi-hook install failed"; }
+  # `systemctl --user` needs the user bus; cloud-init / sudo sessions may not have it.
+  [[ -z ${XDG_RUNTIME_DIR:-} && -d /run/user/$(id -u) ]] && export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+  # the service is started below, after pairing, so skip the installer's own
+  has moshi-hook || { curl -fsSL https://getmoshi.app/install.sh | MOSHI_HOOK_SKIP_SERVICE=1 sh >/dev/null && ok "moshi-hook installed" || warn "moshi-hook install failed"; }
   export PATH="$HOME/.local/bin:$PATH"; hash -r
   if has moshi-hook; then
-    if [[ -n $MOSHI_TOKEN ]]; then
-      moshi-hook pair --token "$MOSHI_TOKEN" --store file >/dev/null 2>&1 && ok "moshi-hook paired" || warn "moshi-hook pair failed"
+    if moshi-hook status --json 2>/dev/null | grep -Eq '"paired": *true'; then
+      ok "moshi-hook already paired"
+    elif [[ -n $MOSHI_TOKEN ]]; then
+      moshi-hook pair --token "$MOSHI_TOKEN" --store file >/dev/null 2>&1 && ok "moshi-hook paired" || warn "moshi-hook pair failed (token used or expired? get a new one in Moshi > Settings > Integrations)"
+    else
+      todo 'Pair Moshi: `moshi-hook pair --token <Moshi > Settings > Integrations> --store file` then `moshi-hook service restart`'
     fi
     moshi-hook install >/dev/null 2>&1 && ok "moshi-hook: agent hooks written" || warn "moshi-hook install (hooks) failed -- rerun after agents are logged in"
-    mkdir -p "$HOME/.config/systemd/user"
-    [[ -f "$HOME/.config/systemd/user/moshi-hook.service" ]] || cat > "$HOME/.config/systemd/user/moshi-hook.service" <<EOF
-[Unit]
-Description=moshi-hook daemon (Moshi agent hooks)
-After=network-online.target
-[Service]
-ExecStart=$(command -v moshi-hook) serve
-Restart=always
-RestartSec=5
-[Install]
-WantedBy=default.target
-EOF
     $SUDO loginctl enable-linger "$USER" >/dev/null 2>&1 || true
-    if systemctl --user daemon-reload >/dev/null 2>&1 && systemctl --user enable --now moshi-hook >/dev/null 2>&1; then
+    if moshi-hook service restart >/dev/null 2>&1 || moshi-hook service install >/dev/null 2>&1; then
       ok "moshi-hook.service (user, lingering)"
     else
-      warn "moshi-hook.service not started (no user systemd?) -- run: moshi-hook serve"
+      warn "moshi-hook.service not started (no user systemd?) -- run: moshi-hook service install"
     fi
-    [[ -z $MOSHI_TOKEN ]] && todo 'Pair Moshi: `moshi-hook pair --token <Moshi > Settings > Agent Hooks> --store file` then `moshi-hook install`'
   fi
 fi
 
