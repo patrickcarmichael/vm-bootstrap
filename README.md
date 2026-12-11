@@ -19,14 +19,17 @@ curl -fsSL https://raw.githubusercontent.com/patrickcarmichael/vm-bootstrap/v2/b
 
 ### Moshi pairing
 
-Pass the pairing token (Moshi app > Settings > Integrations) as an env var. It is
-never written to the repo, the log or `~/bootstrap-todo.md`; keep it in 1Password:
+The pairing token lives in 1Password, never in this repo. From your Mac, `bootstrap-remote.sh`
+reads it with `op` and runs bootstrap on the new host, passing the token over ssh stdin:
 
 ```bash
-MOSHI_TOKEN="$(op read 'op://<vault>/Moshi pairing token/credential')" bash bootstrap.sh
+./bootstrap-remote.sh root@host HOSTNAME_NEW=my-vm TS_AUTHKEY=…
 ```
 
-Re-runs skip pairing when `moshi-hook status` already shows the host paired.
+It reads `op://exe-fleet/Moshi pairing token/credential` (override with `MOSHI_TOKEN_REF`). Without
+`op` or the item, bootstrap still runs and leaves moshi-hook unpaired with a todo. Running
+`bootstrap.sh` directly still works with `MOSHI_TOKEN=… bash bootstrap.sh`. Re-runs skip pairing
+when `moshi-hook status` already shows the host paired.
 
 ## Re-run later (as patrick)
 
