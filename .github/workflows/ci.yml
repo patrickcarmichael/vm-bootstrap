@@ -50,7 +50,7 @@ jobs:
           sudo -u patrick -H bash -lc '
             set -e
             export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH"
-            for b in mise tmux mosh zsh gh atuin zoxide fzf rg fd bat eza starship lazygit delta uv node micro herdr claude codex moshi-hook; do
+            for b in mise tmux mosh zsh gh atuin zoxide fzf rg fd bat eza starship lazygit delta uv node micro herdr claude codex moshi-hook rex; do
               command -v "$b" >/dev/null || { echo "MISSING: $b"; exit 1; }
             done
             grep -q "bootstrap.sh" ~/.bashrc

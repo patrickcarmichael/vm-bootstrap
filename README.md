@@ -31,6 +31,19 @@ It reads `op://exe-fleet/Moshi pairing token/credential` (override with `MOSHI_T
 `bootstrap.sh` directly still works with `MOSHI_TOKEN=… bash bootstrap.sh`. Re-runs skip pairing
 when `moshi-hook status` already shows the host paired.
 
+### On exe.dev: secrets from 1Password Connect
+
+On an exe.dev VM attached to the fleet's `onepassword` integration, bootstrap reads
+its secrets from the **Agent** vault itself, so nothing depends on a laptop being
+online. Each is an API Credential item with the secret in the field `credential`;
+a missing item is skipped with a line in `~/bootstrap-todo.md`:
+
+| Item | Used for |
+|---|---|
+| Tailscale fleet auth key | `tailscale up --auth-key=file:… --hostname exe-<host> --ssh` (key passed as a 0600 file, never in argv) |
+| GitHub fleet token | `gh auth login --with-token` + `gh auth setup-git` for github.com |
+| Moshi pairing token | `moshi-hook pair` |
+
 ## Re-run later (as patrick)
 
 ```bash
@@ -47,10 +60,11 @@ Safe to repeat -- every step is guarded.
 | Base | curl git build-essential tmux mosh zsh unzip jq htop vim … |
 | mise | herdr atuin gh zoxide fzf ripgrep fd bat eza starship lazygit delta yq uv node@lts micro |
 | Agents | Claude Code (native installer), `@openai/codex` via mise (`WITH_AGENTS=1`) |
-| Net | Tailscale (`TS_AUTHKEY` → `tailscale up --ssh`), cloudflared (`CF_TUNNEL_TOKEN` → systemd service), optional wrangler |
+| Net | Tailscale (`TS_AUTHKEY` → `tailscale up --ssh`; on exe.dev the key comes from 1Password and the node is named `exe-<host>`), cloudflared (`CF_TUNNEL_TOKEN` → systemd service), optional wrangler |
+| Remote | [rex server](https://www.superlogical.com/rex/docs/linux/installation) (`rex server install`, starts at boot; `WITH_REX=0` skips); `gh` logged in to github.com from a token + `gh auth setup-git` (`WITH_GH_LOGIN=0` skips) |
 | Shell | mise/atuin/zoxide/starship wired into `.bashrc` + `.zshrc`, `chsh` → zsh, git + delta config, `micro` as `$EDITOR` |
 | Mobile | tmux tuned for Moshi/Blink: `C-a` prefix, mouse, Alt-arrow panes, Alt-number windows, auto-attach session `main` on ssh/mosh (`NO_TMUX=1` to skip), tpm + resurrect/continuum; `moshi-hook` (installed, agent hooks written, its own lingering user service; `MOSHI_TOKEN` pairs it once, `WITH_MOSHI=0` skips) |
-| Keys | `ssh-import-id gh:<user>` for authorized_keys; generates `~/.ssh/id_ed25519` for the user |
+| Keys | `ssh-import-id gh:<user>` for authorized_keys; generates the host's own `~/.ssh/id_ed25519` (never shared between hosts; `WITH_SSH_GITHUB=1` adds it to GitHub) |
 | Todo | writes `~/bootstrap-todo.md` with the remaining manual steps (logins, pairing, key upload) + a tmux cheat sheet |
 | Log | `~/bootstrap-<timestamp>.log` |
 
@@ -67,7 +81,11 @@ Safe to repeat -- every step is guarded.
 | `TZ_NEW` | `America/New_York` | |
 | `GIT_NAME` / `GIT_EMAIL` | -- | or `gh auth setup-git` later |
 | `DOTFILES_REPO` | -- | e.g. `github.com/you/dotfiles`, runs its `install.sh` |
-| `TS_AUTHKEY` | -- | non-interactive tailnet join |
+| `TS_AUTHKEY` | -- | non-interactive tailnet join (exe.dev: read from 1Password item `TS_AUTHKEY_ITEM`, default "Tailscale fleet auth key") |
+| `TS_HOSTNAME` | exe.dev: `exe-<host>` | tailnet node name |
+| `WITH_REX` / `WITH_GH_LOGIN` | `1` | rex server; gh login to github.com |
+| `GH_LOGIN_TOKEN` | -- | token for `gh auth login --with-token` (exe.dev: read from `GH_TOKEN_ITEM`, default "GitHub fleet token") |
+| `WITH_SSH_GITHUB` | `0` | add the host's SSH key to GitHub (token needs `admin:public_key`) |
 | `CF_TUNNEL_TOKEN` | -- | Zero Trust → Tunnels → token |
 
 ## Pinned tool versions
