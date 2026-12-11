@@ -58,6 +58,9 @@ jobs:
             test -f ~/.ssh/id_ed25519 && test -f ~/.ssh/id_ed25519.pub
             test -d ~/.tmux/plugins/tpm && grep -q "prefix C-a" ~/.tmux.conf
             test -f ~/bootstrap-todo.md && grep -q "gh ssh-key add" ~/bootstrap-todo.md
+            # no MOSHI_TOKEN in CI: moshi-hook answers status --json and is left unpaired with a todo
+            moshi-hook status --json | grep -Eq '"paired": *false'
+            grep -q "Pair Moshi" ~/bootstrap-todo.md
             cat ~/bootstrap-todo.md
             echo OK
           '
