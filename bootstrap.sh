@@ -364,10 +364,13 @@ if [[ $WITH_TAILSCALE == 1 ]]; then
   has tailscale || curl -fsSL https://tailscale.com/install.sh | sh
   $SUDO systemctl enable --now tailscaled >/dev/null 2>&1 || true
   # exe.dev VMs join as exe-<host>; elsewhere TS_HOSTNAME, or tailscale's default
+  # An explicit TS_HOSTNAME is also applied to an already-joined node; the derived
+  # exe-<host> default is only used at first join, so re-runs never rename a node.
+  TS_NAME_SET=${TS_HOSTNAME:-}
   if [[ -z ${TS_HOSTNAME+x} && -d /exe.dev ]]; then TS_HOSTNAME="exe-$(hostname -s | tr '[:upper:]' '[:lower:]')"; fi
   TS_HOSTNAME="${TS_HOSTNAME:-}"
   if $SUDO tailscale status >/dev/null 2>&1; then
-    $SUDO tailscale set --ssh --accept-routes >/dev/null 2>&1 && ok "tailscale already up; --ssh --accept-routes set" || ok "tailscale already up"
+    $SUDO tailscale set --ssh --accept-routes ${TS_NAME_SET:+--hostname="$TS_NAME_SET"} >/dev/null 2>&1 && ok "tailscale already up; --ssh --accept-routes${TS_NAME_SET:+ --hostname $TS_NAME_SET} set" || ok "tailscale already up"
   elif [[ -n $TS_AUTHKEY ]] || { TS_AUTHKEY=$(op_connect_read "$TS_AUTHKEY_ITEM") && [[ -n $TS_AUTHKEY ]]; }; then
     # the key reaches tailscale as a 0600 file, never in argv, and is removed right after
     ts_dir=$(mktemp -d); (umask 077; printf '%s' "$TS_AUTHKEY" > "$ts_dir/k")
@@ -375,7 +378,7 @@ if [[ $WITH_TAILSCALE == 1 ]]; then
       ok "tailscale up --ssh --accept-routes${TS_HOSTNAME:+ as $TS_HOSTNAME}"
     else
       warn "tailscale up failed (auth key expired or used up?)"
-      todo "Join tailnet: put a fresh auth key in \"$TS_AUTHKEY_ITEM\" (1Password Agent vault) and rerun, or \`sudo tailscale up --ssh --accept-routes\`"
+      todo "Join tailnet: put a fresh auth key in \"$TS_AUTHKEY_ITEM\" (1Password Agent vault) and rerun, or \`sudo tailscale up --ssh --accept-routes${TS_HOSTNAME:+ --hostname=$TS_HOSTNAME}\`"
     fi
     rm -f -- "$ts_dir/k"; rmdir -- "$ts_dir" 2>/dev/null || true
   else
@@ -446,6 +449,7 @@ if [[ $WITH_GH_LOGIN == 1 ]] && has gh; then
   info "gh login"
   if env -u GH_TOKEN -u GITHUB_TOKEN gh auth status --hostname github.com >/dev/null 2>&1; then
     ok "gh already logged in to github.com"
+    env -u GH_TOKEN -u GITHUB_TOKEN gh auth setup-git --hostname github.com >/dev/null 2>&1 && ok "git uses gh for github.com" || warn "gh auth setup-git failed"
   elif [[ -n $GH_LOGIN_TOKEN ]] || { GH_LOGIN_TOKEN=$(op_connect_read "$GH_TOKEN_ITEM") && [[ -n $GH_LOGIN_TOKEN ]]; }; then
     if printf '%s\n' "$GH_LOGIN_TOKEN" | env -u GH_TOKEN -u GITHUB_TOKEN gh auth login --hostname github.com --git-protocol https --with-token >/dev/null 2>&1; then
       ok "gh logged in to github.com"
@@ -479,8 +483,8 @@ chmod 600 "$HOME/.ssh/config"
 # the private key stays on this host; WITH_SSH_GITHUB=1 adds the public key to GitHub once
 SSH_KEY_TITLE="${TS_HOSTNAME:-$(hostname -s)}"
 if [[ $WITH_SSH_GITHUB == 1 ]] && has gh && env -u GH_TOKEN -u GITHUB_TOKEN gh auth status --hostname github.com >/dev/null 2>&1; then
-  if env -u GH_TOKEN -u GITHUB_TOKEN gh api user/keys --paginate --jq '.[].key' 2>/dev/null | grep -qxF "$(awk '{print $1" "$2}' "$HOME/.ssh/id_ed25519.pub")"; then ok "ssh key already on GitHub"
-  elif env -u GH_TOKEN -u GITHUB_TOKEN gh ssh-key add "$HOME/.ssh/id_ed25519.pub" --title "$SSH_KEY_TITLE" --type authentication >/dev/null 2>&1; then ok "ssh key added to GitHub as $SSH_KEY_TITLE"
+  if env -u GH_TOKEN -u GITHUB_TOKEN GH_HOST=github.com gh api user/keys --paginate --jq '.[].key' 2>/dev/null | grep -qxF "$(awk '{print $1" "$2}' "$HOME/.ssh/id_ed25519.pub")"; then ok "ssh key already on GitHub"
+  elif env -u GH_TOKEN -u GITHUB_TOKEN GH_HOST=github.com gh ssh-key add "$HOME/.ssh/id_ed25519.pub" --title "$SSH_KEY_TITLE" --type authentication >/dev/null 2>&1; then ok "ssh key added to GitHub as $SSH_KEY_TITLE"
   else warn "could not add the ssh key to GitHub (token needs admin:public_key)"; fi
 else
   todo "Add this host's key to GitHub: \`gh ssh-key add ~/.ssh/id_ed25519.pub --title $SSH_KEY_TITLE\`  (\`$PUBKEY\`)"
