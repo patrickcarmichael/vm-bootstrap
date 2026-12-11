@@ -14,8 +14,13 @@ Creates user `patrick` (NOPASSWD sudo, SSH keys from `github.com/patrickcarmicha
 Pin to a known-good release instead of `main` for anything automated:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/patrickcarmichael/vm-bootstrap/v2/bootstrap.sh
+export BOOTSTRAP_URL=https://raw.githubusercontent.com/patrickcarmichael/vm-bootstrap/v2/bootstrap.sh
+curl -fsSL "$BOOTSTRAP_URL" -o bootstrap.sh
+bash bootstrap.sh
 ```
+
+Newer versions use `BOOTSTRAP_URL` to fetch `opc` at the same ref when running
+without a checkout. Keep it set on pinned reruns, too.
 
 ### Moshi pairing
 
@@ -33,16 +38,91 @@ when `moshi-hook status` already shows the host paired.
 
 ### On exe.dev: secrets from 1Password Connect
 
-On an exe.dev VM attached to the fleet's `onepassword` integration, bootstrap reads
-its secrets from the **Agent** vault itself, so nothing depends on a laptop being
-online. Each is an API Credential item with the secret in the field `credential`;
-a missing item is skipped with a line in `~/bootstrap-todo.md`:
+On an exe.dev VM attached to the fleet's `onepassword` integration, bootstrap
+reads its secrets from the **Agent** vault with `opc`. The integration injects the
+Connect bearer token at the network edge; the token is never stored on the VM.
+Each bootstrap secret is an API Credential item with the secret in the field
+`credential`; a missing item is skipped with a line in `~/bootstrap-todo.md`:
 
 | Item | Used for |
 |---|---|
 | Tailscale fleet auth key | `tailscale up --auth-key=file:… --hostname exe-<host> --ssh` (key passed as a 0600 file, never in argv) |
 | GitHub fleet token | `gh auth login --with-token` + `gh auth setup-git` for github.com |
 | Moshi pairing token | `moshi-hook pair` |
+
+#### Using `opc`
+
+Bootstrap installs the standalone Python 3 helper to `~/.local/bin/opc`. It
+uses `OP_CONNECT_URL` (default `https://onepassword.int.exe.xyz`) and
+`OP_CONNECT_VAULT` (default `Agent`). Use the integration URL, not a local
+Connect port, and don't supply a Connect token on the VM.
+
+| Command | Behavior |
+|---|---|
+| `opc read ITEM [FIELD]` | Writes the value to stdout. Defaults to `credential` and falls back to a password or concealed field if the requested field isn't found. |
+| `opc create ITEM --category password\|api_credential [--field NAME] [--generate LENGTH \| --value-stdin]` | Creates an item and refuses titles already visible to Connect. Use `--generate` (1–64) for server-side generation or `--value-stdin` for an existing value; omit both to leave the field empty. The default field is `password` or `credential`, respectively. |
+| `opc upsert ITEM --field NAME --value-stdin` | Sets the named field, adding it if absent, or creates an API Credential item if there is no matching item. |
+| `opc check` | Reports `read`, `read-write`, or `unreachable`. It tests write access by creating and deleting only its own `opc-write-check-<host>-<timestamp>` item. There is no delete subcommand. |
+
+For example, create a server-generated password or pipe an already-generated
+value directly from its producer (replace `your-secret-generator`):
+
+```bash
+opc create "backup password fleet" --category password --generate 64
+your-secret-generator | opc upsert "my-vm backup credential" --field credential --value-stdin
+```
+
+Exit codes: `0` success, `1` not found, `2` conflict or invalid arguments,
+`3` permission denied, `4` unreachable or other Connect failure. Coordinate
+writes to shared titles: Connect does not enforce title uniqueness across
+concurrent callers. Only `opc read` prints secret values; send its
+output straight to the consumer, not to the terminal or an agent transcript.
+Bootstrap runs `opc check`: `read` keeps reads working and adds a todo to
+upgrade the integration token; `unreachable` adds a connectivity todo.
+Individual bootstrap steps that cannot read a required secret skip that setup
+and leave their existing manual todos.
+
+Agent guidance is installed to `~/.config/opc/AGENTS-SNIPPET.md`; bootstrap
+does not modify `~/AGENTS.md`. Agents may save secrets they generate with
+`opc create` or `opc upsert`. Name shared items `<name> fleet` and VM-specific
+items `<vm> <name>`. Never echo values into chat or logs, write them to files
+other than mode-0600 env files, or delete items.
+
+#### One-time upgrade: allow writes to the Agent vault
+
+This changes access for **every VM attached** to the `onepassword` integration.
+An attached VM can use whatever access the token grants, even though it can't
+read the token itself. Keep the token scoped to **Agent** and do not broaden the
+integration's attachments.
+
+1. From a trusted admin workstation signed in to 1Password CLI, identify the
+   existing Connect server (for example, with `op connect server list`).
+   Confirm the server already has read and write access to **Agent**. A new
+   token inherits the server's permissions for the selected vault when no
+   `,r` or `,w` suffix is specified; rotating the token won't broaden the
+   server's own access. If the server itself lacks write access, have the
+   vault administrator review that grant before proceeding.
+2. In Bash on that workstation, replace `CONNECT_SERVER` below with the
+   existing server's ID or name. Create a replacement token and pass it on
+   stdin to the existing integration, without displaying it or putting it on
+   a VM:
+
+   ```bash
+   (
+     set +x
+     token="$(op connect token create 'exe.dev Agent read-write' \
+       --server 'CONNECT_SERVER' --vault Agent)" &&
+       [ -n "$token" ] &&
+       printf '%s\n' "$token" | ssh exe.dev integrations edit onepassword --bearer=-
+   )
+   ```
+
+3. From an attached VM, run `opc check` using the integration URL and verify
+   that it reports `read-write`. Once verified, retire the old token if
+   nothing else uses it.
+
+See the [1Password Connect CLI reference](https://www.1password.dev/cli/reference/management-commands/connect#connect-token-create)
+and the [exe.dev integration rotation guide](https://exe.dev/deploy/agent-secrets#grant-limit-and-revoke).
 
 ## Re-run later (as patrick)
 
@@ -87,6 +167,8 @@ Safe to repeat -- every step is guarded.
 | `GH_LOGIN_TOKEN` | -- | token for `gh auth login --with-token` (exe.dev: read from `GH_TOKEN_ITEM`, default "GitHub fleet token") |
 | `WITH_SSH_GITHUB` | `0` | add the host's SSH key to GitHub (token needs `admin:public_key`) |
 | `CF_TUNNEL_TOKEN` | -- | Zero Trust → Tunnels → token |
+| `OP_CONNECT_URL` | `https://onepassword.int.exe.xyz` | 1Password Connect integration URL |
+| `OP_CONNECT_VAULT` | `Agent` | default vault for `opc` |
 
 ## Pinned tool versions
 
@@ -96,7 +178,8 @@ Commit it as `config/mise.config.toml` so the next VM gets identical versions.
 ## Layout
 
 ```
-bootstrap.sh                 the script (single file, curl-able)
+bootstrap.sh                 the bootstrap entry point (curl-able)
+opc                          standalone 1Password Connect helper
 config/mise.config.toml      pinned mise versions (optional)
 .github/workflows/ci.yml     shellcheck + smoke run in Ubuntu/Debian containers
 ```
