@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Read and save 1Password items through an edge-authenticated Connect URL."""
+
+import argparse
+import json
+import os
+import re
+import socket
+import sys
+import time
+from urllib.error import HTTPError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+
+def sync_attempts():
+    for delay in (0, 0.25, 0.5, 1, 2, 4):
+        if delay:
+            time.sleep(delay)
+        yield
+
+
+class Failure(Exception):
+    def __init__(self, code, message):
+        self.code = code
+        super().__init__(message)
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        # Never replay a write containing a secret to another URL.
+        return None
+
+
+def endpoint_id(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", value):
+        raise Failure(4, "invalid Connect object ID")
+    return value
+
+
+class Connect:
+    def __init__(self):
+        url = os.environ.get("OP_CONNECT_URL", "https://onepassword.int.exe.xyz")
+        parts = urlsplit(url)
+        if (parts.scheme not in ("http", "https") or not parts.hostname
+                or parts.username is not None or parts.query or parts.fragment):
+            raise Failure(4, "invalid Connect URL")
+        self.base = url.rstrip("/") + "/v1"
+        self.opener = build_opener(NoRedirect())
+
+    def request(self, method, path, payload=None, query=None, response=True):
+        url = self.base + path + ("?" + urlencode(query) if query else "")
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {"Content-Type": "application/json"} if data is not None else {}
+        try:
+            with self.opener.open(Request(url, data, headers, method=method), timeout=15) as result:
+                if response:
+                    return json.load(result)
+        except HTTPError as error:
+            status = error.code
+            error.close()
+            if status == 404:
+                raise Failure(1, "Connect resource not found") from None
+            if status == 409:
+                raise Failure(2, "Connect reported a conflict") from None
+            if status in (401, 403):
+                raise Failure(3, "Connect permission denied") from None
+            raise Failure(4, "Connect request failed (HTTP %d)" % status) from None
+        except Exception:
+            raise Failure(4, "Connect request failed") from None
+
+    def find(self, path, key, value):
+        # Connect documents a basic name/title eq filter, not escaping rules.
+        # For embedded quotes or backslashes, list and match literally instead.
+        query = None if any(c in value for c in '"\\') else {"filter": f'{key} eq "{value}"'}
+        return [obj for obj in self.request("GET", path, query=query) if obj.get(key) == value]
+
+    def vault(self):
+        name = os.environ.get("OP_CONNECT_VAULT", "Agent")
+        vaults = self.find("/vaults", "name", name)
+        if not vaults:
+            raise Failure(1, "vault not found")
+        return endpoint_id(vaults[0]["id"])
+
+
+def matches(field, name):
+    return any(str(field.get(key, "")).lower() == name.lower() for key in ("label", "id"))
+
+
+def item_path(items, item):
+    return items + "/" + endpoint_id(item["id"])
+
+
+def new_item(vault, title, category, fields):
+    return {"vault": {"id": vault}, "title": title, "category": category, "fields": fields}
+
+
+def write_check(connect, items, vault):
+    host = re.sub(r"[^a-zA-Z0-9-]", "-", socket.gethostname())[:63]
+    title = f"opc-write-check-{host}-{time.time_ns()}"
+    if connect.find(items, "title", title):
+        raise Failure(4, "write check title already exists; nothing changed")
+    try:
+        probe = {"id": "password", "label": "password", "type": "CONCEALED",
+                 "purpose": "PASSWORD", "value": "not-a-secret"}
+        created = connect.request("POST", items, new_item(vault, title, "PASSWORD", [probe]))
+    except Failure as error:
+        if error.code == 3:
+            print("read")
+            return 0
+        if error.code == 4:
+            print(f"opc: write check creation uncertain; look for {title}", file=sys.stderr)
+        raise
+    try:
+        # Only delete the ID returned by this POST, never the result of a lookup.
+        if not isinstance(created, dict) or created.get("title") != title:
+            raise Failure(4, "unexpected write check response")
+        path = item_path(items, created)
+        # Connect's read/modify path may briefly lag a successful POST.
+        for _ in sync_attempts():
+            try:
+                connect.request("DELETE", path, response=False)
+                break
+            except Failure as error:
+                if error.code != 1:
+                    raise
+        else:
+            raise Failure(4, "write check item did not become available for deletion")
+    except Exception:
+        raise Failure(4, f"write check cleanup failed; remove {title} in 1Password") from None
+    print("read-write")
+    return 0
+
+
+def stdin_value():
+    if sys.stdin.isatty():
+        raise Failure(2, "pipe the value to stdin; interactive input is not accepted")
+    try:
+        return sys.stdin.buffer.read().decode("utf-8")
+    except (OSError, UnicodeError):
+        raise Failure(2, "could not read a UTF-8 value from stdin") from None
+
+
+def execute(args):
+    connect = Connect()
+    vault = connect.vault()
+    items = f"/vaults/{vault}/items"
+    if args.command == "check":
+        return write_check(connect, items, vault)
+    found = connect.find(items, "title", args.item)
+    if args.command == "read":
+        if not found:
+            raise Failure(1, "item not found")
+        fields = connect.request("GET", item_path(items, found[0])).get("fields") or []
+        candidates = [f for f in fields if f.get("value")]
+        pick = next((f for f in candidates if matches(f, args.field)), None)
+        if pick is None:
+            pick = next((f for f in candidates if f.get("purpose") == "PASSWORD"
+                         or f.get("type") == "CONCEALED"), None)
+        if pick is None:
+            raise Failure(1, "field not found")
+        sys.stdout.write(pick["value"].strip())
+        return 0
+
+    if found and (args.command == "create" or len(found) > 1):
+        raise Failure(2, "an item with that title already exists" if args.command == "create"
+                      else "multiple items have that title; refusing to update")
+    category = args.category.upper() if args.command == "create" else "API_CREDENTIAL"
+    label = args.field if args.field is not None else (
+        "password" if category == "PASSWORD" else "credential")
+    field = {"label": label, "type": "CONCEALED"}
+    if category == "PASSWORD" and label.lower() == "password":
+        field["id"] = "password"
+        field["purpose"] = "PASSWORD"
+    if args.value_stdin:
+        field["value"] = stdin_value()
+    elif args.generate is not None:
+        field.update(generate=True, recipe={"length": args.generate})
+    if not found:
+        # Ignore the POST body, which can contain the server-generated value.
+        connect.request("POST", items, new_item(vault, args.item, category, [field]), response=False)
+        # Wait for the title index before acknowledging creation so an immediate
+        # retry sees the item. This cannot serialize concurrent creators.
+        try:
+            for _ in sync_attempts():
+                if connect.find(items, "title", args.item):
+                    return 0
+        except Exception:
+            pass
+        raise Failure(4, "creation accepted but not yet confirmed; check the vault before retrying")
+    else:
+        path = item_path(items, found[0])
+        fields = connect.request("GET", path).get("fields") or []
+        # Prefer an explicit ID, then the label. Never overwrite an unrelated secret.
+        targets = [f for f in fields if str(f.get("id", "")).lower() == label.lower()]
+        targets = targets or [f for f in fields if matches(f, label)]
+        if len(targets) > 1:
+            raise Failure(2, "multiple fields match; refusing to update")
+        if targets:
+            fid = endpoint_id(targets[0]["id"])
+            patch = {"op": "add", "path": f"/fields/{fid}/value", "value": field["value"]}
+        else:
+            patch = {"op": "add", "path": "/fields", "value": field}
+        connect.request("PATCH", path, [patch], response=False)
+    return 0
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse may include raw argv in its errors. Don't echo it.
+        self.exit(2, "opc: invalid arguments; see opc --help\n")
+
+
+def main():
+    parser = Parser(prog="opc", description=__doc__, allow_abbrev=False)
+    commands = parser.add_subparsers(dest="command", required=True)
+    read = commands.add_parser("read", help="print an item field", allow_abbrev=False)
+    read.add_argument("item")
+    read.add_argument("field", nargs="?", default="credential")
+    create = commands.add_parser("create", help="create a new item", allow_abbrev=False)
+    create.add_argument("item")
+    create.add_argument("--category", required=True, choices=("password", "api_credential"))
+    create.add_argument("--field")
+    value = create.add_mutually_exclusive_group()
+    value.add_argument("--generate", type=int, metavar="LENGTH")
+    value.add_argument("--value-stdin", action="store_true")
+    upsert = commands.add_parser("upsert", help="set one field or create an item", allow_abbrev=False)
+    upsert.add_argument("item")
+    upsert.add_argument("--field", required=True)
+    upsert.add_argument("--value-stdin", action="store_true", required=True)
+    commands.add_parser("check", help="check read and write access", allow_abbrev=False)
+    args = parser.parse_args()
+    if getattr(args, "generate", None) is not None and not 1 <= args.generate <= 64:
+        create.exit(2, "opc: generation length must be between 1 and 64\n")
+    if getattr(args, "item", None) == "" or getattr(args, "field", None) == "":
+        parser.error("empty name")
+    try:
+        return execute(args)
+    except Failure as error:
+        if args.command == "check":
+            print("unreachable")
+        print(f"opc: {error}", file=sys.stderr)
+        return error.code
+    except Exception:
+        if args.command == "check":
+            print("unreachable")
+        print("opc: unexpected Connect or I/O error", file=sys.stderr)
+        return 4
+
+
+if __name__ == "__main__":
+    sys.exit(main())

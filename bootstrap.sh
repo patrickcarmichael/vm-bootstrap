@@ -9,6 +9,10 @@
 # Later, as patrick (idempotent; safe to re-run):
 #   bash bootstrap.sh
 #
+# opc comes from the same Git checkout when available. With only bootstrap.sh,
+# set BOOTSTRAP_URL to its raw .../<ref>/bootstrap.sh URL to fetch opc at that ref.
+# Without it, the download uses main. Set it again on pinned ~/bootstrap.sh reruns.
+#
 # Env toggles (1/0):
 #   BOOTSTRAP_USER=patrick  GITHUB_USER=patrickcarmichael
 #   WITH_TAILSCALE=1  WITH_CLOUDFLARED=1  WITH_HERDR=1  WITH_AGENTS=1  WITH_ZSH=1
@@ -37,6 +41,7 @@ USER="${USER:-$(id -un)}"; export USER
 HOME="${HOME:-$(getent passwd "$USER" | cut -d: -f6)}"; export HOME
 
 BOOTSTRAP_USER="${BOOTSTRAP_USER:-patrick}"
+BOOTSTRAP_URL="${BOOTSTRAP_URL:-https://raw.githubusercontent.com/patrickcarmichael/vm-bootstrap/main/bootstrap.sh}"
 GITHUB_USER="${GITHUB_USER:-patrickcarmichael}"
 WITH_TAILSCALE="${WITH_TAILSCALE:-1}"
 WITH_CLOUDFLARED="${WITH_CLOUDFLARED:-1}"
@@ -91,6 +96,30 @@ set_kv() { # file key value
   fi
 }
 
+# Look beside bootstrap.sh only at a Git checkout root, not beside a curl download.
+checkout_opc() {
+  local dir
+  [[ -f "$0" ]] || return 1
+  dir=$(dirname -- "$0")
+  [[ -e "$dir/.git" && -f "$dir/opc" && -s "$dir/opc" && -r "$dir/opc" ]] || return 1
+  printf '%s\n' "$dir/opc"
+}
+
+# Take a local copy on stdin, or download from the URL argument. Replace only
+# after a successful transfer so a failed download cannot clobber an install.
+install_opc() (
+  local dest="$HOME/.local/bin/opc" tmp
+  install -d -- "${dest%/*}" || return
+  tmp=$(mktemp -- "$dest.XXXXXX") || return
+  trap 'rm -f -- "$tmp"' EXIT
+  if (( $# )); then
+    curl -fsSL --max-time 30 -o "$tmp" -- "$1" || return
+  else
+    cat > "$tmp" || return
+  fi
+  [[ -s $tmp ]] && chmod 0755 "$tmp" && mv -fT -- "$tmp" "$dest"
+)
+
 # ---------- detect OS ----------
 . /etc/os-release
 case "${ID:-}${ID_LIKE:+ $ID_LIKE}" in
@@ -135,11 +164,18 @@ if [[ $EUID -eq 0 && "$USER" != "$BOOTSTRAP_USER" ]]; then
 
   # hand off: copy script, re-run as the user with the same env
   if [[ -f "$0" ]]; then cp "$0" "$H/bootstrap.sh"
-  else curl -fsSL "${BOOTSTRAP_URL:-https://raw.githubusercontent.com/patrickcarmichael/vm-bootstrap/main/bootstrap.sh}" -o "$H/bootstrap.sh"; fi
+  else curl -fsSL -o "$H/bootstrap.sh" -- "$BOOTSTRAP_URL"; fi
   chown "$BOOTSTRAP_USER:$BOOTSTRAP_USER" "$H/bootstrap.sh"
+  handoff_args=()
+  # Open the checkout copy as root, but write the install as the target user.
+  # This also works when the user cannot traverse the root checkout directory.
+  if opc_src=$(checkout_opc) &&
+     sudo -u "$BOOTSTRAP_USER" -H bash -c "$(declare -f install_opc); install_opc" < "$opc_src"; then
+    handoff_args+=(--opc-installed)
+  fi
   info "re-running as $BOOTSTRAP_USER"
-  exec sudo -u "$BOOTSTRAP_USER" -H --preserve-env=BOOTSTRAP_USER,GITHUB_USER,WITH_TAILSCALE,WITH_CLOUDFLARED,WITH_HERDR,WITH_AGENTS,WITH_ZSH,WITH_DOCKER,WITH_WRANGLER,WITH_UFW,WITH_SWAP,SWAP_GB,HOSTNAME_NEW,TZ_NEW,GIT_NAME,GIT_EMAIL,DOTFILES_REPO,TS_AUTHKEY,CF_TUNNEL_TOKEN,MOSHI_TOKEN,WITH_MOSHI,OP_CONNECT_URL,OP_CONNECT_VAULT,MOSHI_TOKEN_VAULT,MOSHI_TOKEN_ITEM,MOSHI_TOKEN_FIELD,SSH_PORT,TS_HOSTNAME,TS_AUTHKEY_ITEM,WITH_REX,WITH_GH_LOGIN,GH_LOGIN_TOKEN,GH_TOKEN_ITEM,WITH_SSH_GITHUB \
-    bash "$H/bootstrap.sh"
+  exec sudo -u "$BOOTSTRAP_USER" -H --preserve-env=BOOTSTRAP_USER,BOOTSTRAP_URL,GITHUB_USER,WITH_TAILSCALE,WITH_CLOUDFLARED,WITH_HERDR,WITH_AGENTS,WITH_ZSH,WITH_DOCKER,WITH_WRANGLER,WITH_UFW,WITH_SWAP,SWAP_GB,HOSTNAME_NEW,TZ_NEW,GIT_NAME,GIT_EMAIL,DOTFILES_REPO,TS_AUTHKEY,CF_TUNNEL_TOKEN,MOSHI_TOKEN,WITH_MOSHI,OP_CONNECT_URL,OP_CONNECT_VAULT,MOSHI_TOKEN_VAULT,MOSHI_TOKEN_ITEM,MOSHI_TOKEN_FIELD,SSH_PORT,TS_HOSTNAME,TS_AUTHKEY_ITEM,WITH_REX,WITH_GH_LOGIN,GH_LOGIN_TOKEN,GH_TOKEN_ITEM,WITH_SSH_GITHUB \
+    bash "$H/bootstrap.sh" "${handoff_args[@]}"
 fi
 
 # ---------- stage 1: as $BOOTSTRAP_USER ----------
@@ -162,7 +198,7 @@ case $PKG in
     export DEBIAN_FRONTEND=noninteractive
     $SUDO apt-get update -qq
     $SUDO apt-get install -y -qq --no-install-recommends \
-      ca-certificates curl wget git gnupg lsb-release build-essential \
+      ca-certificates curl wget git python3 gnupg lsb-release build-essential \
       tmux mosh unzip zip tar xz-utils jq htop less vim tree \
       locales openssh-client ufw unattended-upgrades apt-listchanges ssh-import-id
     [[ $WITH_ZSH == 1 ]] && $SUDO apt-get install -y -qq --no-install-recommends zsh
@@ -171,17 +207,61 @@ case $PKG in
     $SUDO update-locale LANG=en_US.UTF-8 >/dev/null 2>&1 || true
     ;;
   dnf)
-    $SUDO dnf install -y -q ca-certificates curl wget git gnupg2 gcc gcc-c++ make \
+    $SUDO dnf install -y -q ca-certificates curl wget git python3 gnupg2 gcc gcc-c++ make \
       tmux mosh unzip zip tar xz jq htop less vim tree openssh-clients dnf-automatic
     [[ $WITH_ZSH == 1 ]] && $SUDO dnf install -y -q zsh
     ;;
   pacman)
-    $SUDO pacman -Syu --noconfirm --needed base-devel curl wget git gnupg \
+    $SUDO pacman -Syu --noconfirm --needed base-devel curl wget git python gnupg \
       tmux mosh unzip zip tar xz jq htop less vim tree openssh
     [[ $WITH_ZSH == 1 ]] && $SUDO pacman -S --noconfirm --needed zsh
     ;;
 esac
 ok "base packages"
+
+# ---------- opc (1Password Connect, authenticated by the exe.dev integration) ----------
+OPC_BIN="$HOME/.local/bin/opc"
+bootstrap_url_path=${BOOTSTRAP_URL%%[?#]*}
+if [[ ${1:-} == --opc-installed && -x $OPC_BIN ]] ||
+   { opc_src=$(checkout_opc) && install_opc < "$opc_src"; } ||
+   { [[ $bootstrap_url_path == */bootstrap.sh ]] &&
+     install_opc "${bootstrap_url_path%bootstrap.sh}opc${BOOTSTRAP_URL#"$bootstrap_url_path"}"; }; then
+  ok "opc installed"
+  opc_status=$("$OPC_BIN" check) || true
+  case "$opc_status" in
+    read-write) ok "1Password Connect: read-write" ;;
+    read) todo '1Password writes are disabled: the `onepassword` integration needs a read-write Connect token for the vault' ;;
+    *)
+      warn "1Password Connect unavailable; secrets that cannot be read need manual setup"
+      todo '1Password Connect unreachable: check the `onepassword` integration and vault access, then rerun or supply the required secrets manually'
+      ;;
+  esac
+else
+  OPC_BIN=
+  warn "opc install failed; skipping 1Password lookups"
+  todo 'Install `opc`: rerun from a checkout or with `BOOTSTRAP_URL` set to the raw URL ending in `/bootstrap.sh`'
+fi
+
+install -d "$HOME/.config/opc"
+cat > "$HOME/.config/opc/AGENTS-SNIPPET.md" <<'EOF'
+# Saving secrets with 1Password Connect
+
+- Agents may save secrets they generate with `opc create` or `opc upsert`.
+  Call shared items `<name> fleet` and VM-specific items `<vm> <name>`.
+- Prefer `opc create ... --generate LENGTH` for server-generated secrets.
+  To save a value you already have, feed it via stdin with `--value-stdin`,
+  never in command arguments.
+- Never echo secret values into chat, logs, or files other than mode-600
+  environment files. If you need to retrieve a secret, capture or pipe the
+  output of `opc read` rather than printing it.
+- Never delete 1Password items.
+EOF
+
+op_connect_read() { # ITEM [FIELD] [VAULT] -> prints the value or returns 1
+  [[ -n ${1:-} && -x $OPC_BIN ]] || return 1
+  OP_CONNECT_VAULT="${3:-${OP_CONNECT_VAULT:-Agent}}" \
+    "$OPC_BIN" read -- "$1" "${2:-credential}" 2>/dev/null || return 1
+}
 
 # ---------- hostname / timezone ----------
 if [[ -n $HOSTNAME_NEW ]]; then $SUDO hostnamectl set-hostname "$HOSTNAME_NEW" && ok "hostname $HOSTNAME_NEW"; fi
@@ -292,32 +372,6 @@ fi
 # On an exe.dev VM attached to the fleet's 1Password Connect integration, the token
 # can come from there (Agent vault, item "Moshi pairing token", field "credential"),
 # so no other machine has to be online. Prints the token or nothing.
-op_connect_read() { # ITEM [FIELD] [VAULT] -> prints the value, or nothing and returns 1
-  [[ -n ${1:-} ]] && has python3 || return 1
-  OPC_ITEM=$1 OPC_FIELD=${2:-credential} OPC_VAULT=${3:-${OP_CONNECT_VAULT:-Agent}} python3 - 2>/dev/null <<'PY'
-import json, os, sys, urllib.parse, urllib.request
-base = os.environ.get("OP_CONNECT_URL", "https://onepassword.int.exe.xyz").rstrip("/") + "/v1"
-vault, item, field = os.environ["OPC_VAULT"], os.environ["OPC_ITEM"], os.environ["OPC_FIELD"].lower()
-q = urllib.parse.quote
-def get(path, **query):
-    url = base + path + ("?" + urllib.parse.urlencode(query) if query else "")
-    with urllib.request.urlopen(url, timeout=15) as r:
-        return json.load(r)
-try:
-    vaults = [v for v in get("/vaults", filter='name eq "%s"' % vault) if v.get("name") == vault]
-    if not vaults: sys.exit(1)
-    vid = vaults[0]["id"]
-    items = [i for i in get("/vaults/%s/items" % q(vid), filter='title eq "%s"' % item) if i.get("title") == item]
-    if not items: sys.exit(1)
-    fields = get("/vaults/%s/items/%s" % (q(vid), q(items[0]["id"]))).get("fields") or []
-except Exception:
-    sys.exit(1)
-pick = [f for f in fields if f.get("value") and (str(f.get("label", "")).lower() == field or str(f.get("id", "")).lower() == field)]
-pick = pick or [f for f in fields if f.get("value") and (f.get("purpose") == "PASSWORD" or f.get("type") == "CONCEALED")]
-if not pick: sys.exit(1)
-sys.stdout.write(pick[0]["value"].strip())
-PY
-}
 moshi_connect_token() {
   op_connect_read "${MOSHI_TOKEN_ITEM:-Moshi pairing token}" "${MOSHI_TOKEN_FIELD:-credential}" "${MOSHI_TOKEN_VAULT:-Agent}"
 }

@@ -40,6 +40,7 @@ sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 # so none of them is in the remote command line or either machine's argv.
 {
   printf 'MOSHI_TOKEN=%s\n' "$(sq "$token")"
+  printf 'BOOTSTRAP_URL=%s\n' "$(sq "$url")"
   for kv in "$@"; do printf '%s=%s\n' "${kv%%=*}" "$(sq "${kv#*=}")"; done
 } | ssh "$host" 'set -a; . /dev/stdin; set +a
 f=$(mktemp) || exit 1
