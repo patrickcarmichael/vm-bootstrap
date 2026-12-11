@@ -15,6 +15,9 @@
 #   WITH_DOCKER=0     WITH_WRANGLER=0     WITH_UFW=1    WITH_SWAP=1    SWAP_GB=2
 #   HOSTNAME_NEW=""   TZ_NEW="America/New_York"  GIT_NAME=""  GIT_EMAIL=""  SSH_PORT=22
 #   DOTFILES_REPO=""  TS_AUTHKEY=""  CF_TUNNEL_TOKEN=""  MOSHI_TOKEN=""  WITH_MOSHI=1
+#   TS_HOSTNAME=""  (exe.dev: exe-<host>)  WITH_REX=1  WITH_GH_LOGIN=1  WITH_SSH_GITHUB=0
+#   On exe.dev, TS_AUTHKEY / the gh token / MOSHI_TOKEN come from 1Password Connect
+#   (Agent vault: "Tailscale fleet auth key", "GitHub fleet token", "Moshi pairing token").
 #
 # What you get:
 #   system: user+sudo, github ssh keys, sshd hardening (keys only, port 22 stays public),
@@ -22,7 +25,8 @@
 #   base:   curl git build-essential tmux mosh zsh unzip jq htop …
 #   mise:   herdr atuin gh zoxide fzf ripgrep fd bat eza starship lazygit delta yq uv node
 #           + claude-code + codex (WITH_AGENTS)
-#   net:    tailscale (TS_AUTHKEY → auto-join w/ --ssh), cloudflared (CF_TUNNEL_TOKEN → systemd service)
+#   net:    tailscale (TS_AUTHKEY → auto-join w/ --ssh, exe-<host> on exe.dev), cloudflared (CF_TUNNEL_TOKEN → systemd service)
+#   remote: rex server (WITH_REX), gh login to github.com from a token (WITH_GH_LOGIN)
 #   shell:  mise/atuin/zoxide/starship in ~/.bashrc & ~/.zshrc, chsh zsh, tmux.conf, git config
 #   mobile: tmux tuned for Moshi/Blink (C-a prefix, auto-attach "main" on ssh/mosh), moshi-hook daemon, micro editor
 #   log:    ~/bootstrap-<date>.log, open tasks -> ~/bootstrap-todo.md
@@ -54,6 +58,12 @@ TS_AUTHKEY="${TS_AUTHKEY:-}"
 CF_TUNNEL_TOKEN="${CF_TUNNEL_TOKEN:-}"
 MOSHI_TOKEN="${MOSHI_TOKEN:-}"
 WITH_MOSHI="${WITH_MOSHI:-1}"
+TS_AUTHKEY_ITEM="${TS_AUTHKEY_ITEM:-Tailscale fleet auth key}"
+WITH_REX="${WITH_REX:-1}"
+WITH_GH_LOGIN="${WITH_GH_LOGIN:-1}"
+GH_LOGIN_TOKEN="${GH_LOGIN_TOKEN:-}"
+GH_TOKEN_ITEM="${GH_TOKEN_ITEM:-GitHub fleet token}"
+WITH_SSH_GITHUB="${WITH_SSH_GITHUB:-0}"
 
 # ---------- helpers ----------
 c_info=$'\e[1;34m'; c_ok=$'\e[1;32m'; c_warn=$'\e[1;33m'; c_err=$'\e[1;31m'; c_off=$'\e[0m'
@@ -128,7 +138,7 @@ if [[ $EUID -eq 0 && "$USER" != "$BOOTSTRAP_USER" ]]; then
   else curl -fsSL "${BOOTSTRAP_URL:-https://raw.githubusercontent.com/patrickcarmichael/vm-bootstrap/main/bootstrap.sh}" -o "$H/bootstrap.sh"; fi
   chown "$BOOTSTRAP_USER:$BOOTSTRAP_USER" "$H/bootstrap.sh"
   info "re-running as $BOOTSTRAP_USER"
-  exec sudo -u "$BOOTSTRAP_USER" -H --preserve-env=BOOTSTRAP_USER,GITHUB_USER,WITH_TAILSCALE,WITH_CLOUDFLARED,WITH_HERDR,WITH_AGENTS,WITH_ZSH,WITH_DOCKER,WITH_WRANGLER,WITH_UFW,WITH_SWAP,SWAP_GB,HOSTNAME_NEW,TZ_NEW,GIT_NAME,GIT_EMAIL,DOTFILES_REPO,TS_AUTHKEY,CF_TUNNEL_TOKEN,MOSHI_TOKEN,WITH_MOSHI,OP_CONNECT_URL,MOSHI_TOKEN_VAULT,MOSHI_TOKEN_ITEM,MOSHI_TOKEN_FIELD,SSH_PORT \
+  exec sudo -u "$BOOTSTRAP_USER" -H --preserve-env=BOOTSTRAP_USER,GITHUB_USER,WITH_TAILSCALE,WITH_CLOUDFLARED,WITH_HERDR,WITH_AGENTS,WITH_ZSH,WITH_DOCKER,WITH_WRANGLER,WITH_UFW,WITH_SWAP,SWAP_GB,HOSTNAME_NEW,TZ_NEW,GIT_NAME,GIT_EMAIL,DOTFILES_REPO,TS_AUTHKEY,CF_TUNNEL_TOKEN,MOSHI_TOKEN,WITH_MOSHI,OP_CONNECT_URL,OP_CONNECT_VAULT,MOSHI_TOKEN_VAULT,MOSHI_TOKEN_ITEM,MOSHI_TOKEN_FIELD,SSH_PORT,TS_HOSTNAME,TS_AUTHKEY_ITEM,WITH_REX,WITH_GH_LOGIN,GH_LOGIN_TOKEN,GH_TOKEN_ITEM,WITH_SSH_GITHUB \
     bash "$H/bootstrap.sh"
 fi
 
@@ -282,14 +292,12 @@ fi
 # On an exe.dev VM attached to the fleet's 1Password Connect integration, the token
 # can come from there (Agent vault, item "Moshi pairing token", field "credential"),
 # so no other machine has to be online. Prints the token or nothing.
-moshi_connect_token() {
-  has python3 || return 1
-  python3 - 2>/dev/null <<'PY'
+op_connect_read() { # ITEM [FIELD] [VAULT] -> prints the value, or nothing and returns 1
+  [[ -n ${1:-} ]] && has python3 || return 1
+  OPC_ITEM=$1 OPC_FIELD=${2:-credential} OPC_VAULT=${3:-${OP_CONNECT_VAULT:-Agent}} python3 - 2>/dev/null <<'PY'
 import json, os, sys, urllib.parse, urllib.request
 base = os.environ.get("OP_CONNECT_URL", "https://onepassword.int.exe.xyz").rstrip("/") + "/v1"
-vault = os.environ.get("MOSHI_TOKEN_VAULT", "Agent")
-item = os.environ.get("MOSHI_TOKEN_ITEM", "Moshi pairing token")
-field = os.environ.get("MOSHI_TOKEN_FIELD", "credential").lower()
+vault, item, field = os.environ["OPC_VAULT"], os.environ["OPC_ITEM"], os.environ["OPC_FIELD"].lower()
 q = urllib.parse.quote
 def get(path, **query):
     url = base + path + ("?" + urllib.parse.urlencode(query) if query else "")
@@ -307,8 +315,11 @@ except Exception:
 pick = [f for f in fields if f.get("value") and (str(f.get("label", "")).lower() == field or str(f.get("id", "")).lower() == field)]
 pick = pick or [f for f in fields if f.get("value") and (f.get("purpose") == "PASSWORD" or f.get("type") == "CONCEALED")]
 if not pick: sys.exit(1)
-sys.stdout.write(pick[0]["value"])
+sys.stdout.write(pick[0]["value"].strip())
 PY
+}
+moshi_connect_token() {
+  op_connect_read "${MOSHI_TOKEN_ITEM:-Moshi pairing token}" "${MOSHI_TOKEN_FIELD:-credential}" "${MOSHI_TOKEN_VAULT:-Agent}"
 }
 
 if [[ $WITH_MOSHI == 1 ]]; then
@@ -352,10 +363,24 @@ if [[ $WITH_TAILSCALE == 1 ]]; then
   info "tailscale"
   has tailscale || curl -fsSL https://tailscale.com/install.sh | sh
   $SUDO systemctl enable --now tailscaled >/dev/null 2>&1 || true
-  if [[ -n $TS_AUTHKEY ]]; then
-    $SUDO tailscale up --authkey "$TS_AUTHKEY" --ssh --accept-routes && ok "tailscale up --ssh --accept-routes"
-  elif $SUDO tailscale status >/dev/null 2>&1; then
-    $SUDO tailscale set --ssh --accept-routes >/dev/null 2>&1 && ok "tailscale already up; --ssh --accept-routes set" || ok "tailscale already up"
+  # exe.dev VMs join as exe-<host>; elsewhere TS_HOSTNAME, or tailscale's default
+  # An explicit TS_HOSTNAME is also applied to an already-joined node; the derived
+  # exe-<host> default is only used at first join, so re-runs never rename a node.
+  TS_NAME_SET=${TS_HOSTNAME:-}
+  if [[ -z ${TS_HOSTNAME+x} && -d /exe.dev ]]; then TS_HOSTNAME="exe-$(hostname -s | tr '[:upper:]' '[:lower:]')"; fi
+  TS_HOSTNAME="${TS_HOSTNAME:-}"
+  if $SUDO tailscale status >/dev/null 2>&1; then
+    $SUDO tailscale set --ssh --accept-routes ${TS_NAME_SET:+--hostname="$TS_NAME_SET"} >/dev/null 2>&1 && ok "tailscale already up; --ssh --accept-routes${TS_NAME_SET:+ --hostname $TS_NAME_SET} set" || ok "tailscale already up"
+  elif [[ -n $TS_AUTHKEY ]] || { TS_AUTHKEY=$(op_connect_read "$TS_AUTHKEY_ITEM") && [[ -n $TS_AUTHKEY ]]; }; then
+    # the key reaches tailscale as a 0600 file, never in argv, and is removed right after
+    ts_dir=$(mktemp -d); (umask 077; printf '%s' "$TS_AUTHKEY" > "$ts_dir/k")
+    if $SUDO tailscale up --auth-key="file:$ts_dir/k" ${TS_HOSTNAME:+--hostname="$TS_HOSTNAME"} --ssh --accept-routes >/dev/null; then
+      ok "tailscale up --ssh --accept-routes${TS_HOSTNAME:+ as $TS_HOSTNAME}"
+    else
+      warn "tailscale up failed (auth key expired or used up?)"
+      todo "Join tailnet: put a fresh auth key in \"$TS_AUTHKEY_ITEM\" (1Password Agent vault) and rerun, or \`sudo tailscale up --ssh --accept-routes${TS_HOSTNAME:+ --hostname=$TS_HOSTNAME}\`"
+    fi
+    rm -f -- "$ts_dir/k"; rmdir -- "$ts_dir" 2>/dev/null || true
   else
     warn "run: sudo tailscale up --ssh --accept-routes"; todo 'Join tailnet: `sudo tailscale up --ssh --accept-routes` (approve the URL, then confirm with `tailscale status --self --json | grep -c SSH_HostKeys` = 1)'
   fi
@@ -406,6 +431,37 @@ if [[ $WITH_UFW == 1 ]] && has ufw; then
   $SUDO ufw --force enable >/dev/null && ok "ufw: $SSH_PORT/tcp + mosh udp + tailscale0 (open $SSH_PORT + 60000-61000/udp in the provider firewall too)"
 fi
 
+# ---------- rex server (https://www.superlogical.com/rex/docs/linux/installation) ----------
+if [[ $WITH_REX == 1 ]]; then
+  info "rex server"
+  has rex || { timeout -k 10 300 bash -c 'set -o pipefail; curl -fsSL --max-time 60 https://pkgs.superlogical.com/rex/install.sh | sh' >/dev/null 2>&1 && ok "rex installed" || warn "rex install failed"; }
+  hash -r
+  if has rex; then
+    $SUDO loginctl enable-linger "$USER" >/dev/null 2>&1 || true
+    if [[ -z ${XDG_RUNTIME_DIR:-} && -d /run/user/$(id -u) ]]; then XDG_RUNTIME_DIR=/run/user/$(id -u); export XDG_RUNTIME_DIR; fi
+    if timeout -k 10 120 rex server install </dev/null >/dev/null 2>&1; then ok "rex server starts at boot ($(rex version 2>/dev/null | head -1))"
+    else warn "rex server install failed"; todo 'Rex: `rex server install` (or `rex server start` without systemd)'; fi
+  fi
+fi
+
+# ---------- gh login to github.com (token: GH_LOGIN_TOKEN, else 1Password Connect) ----------
+if [[ $WITH_GH_LOGIN == 1 ]] && has gh; then
+  info "gh login"
+  if env -u GH_TOKEN -u GITHUB_TOKEN gh auth status --hostname github.com >/dev/null 2>&1; then
+    ok "gh already logged in to github.com"
+    env -u GH_TOKEN -u GITHUB_TOKEN gh auth setup-git --hostname github.com >/dev/null 2>&1 && ok "git uses gh for github.com" || warn "gh auth setup-git failed"
+  elif [[ -n $GH_LOGIN_TOKEN ]] || { GH_LOGIN_TOKEN=$(op_connect_read "$GH_TOKEN_ITEM") && [[ -n $GH_LOGIN_TOKEN ]]; }; then
+    if printf '%s\n' "$GH_LOGIN_TOKEN" | env -u GH_TOKEN -u GITHUB_TOKEN gh auth login --hostname github.com --git-protocol https --with-token >/dev/null 2>&1; then
+      ok "gh logged in to github.com"
+      env -u GH_TOKEN -u GITHUB_TOKEN gh auth setup-git --hostname github.com >/dev/null 2>&1 && ok "git uses gh for github.com" || warn "gh auth setup-git failed"
+    else
+      warn "gh refused the token (expired or revoked?)"
+      todo "GitHub CLI: put a fresh token in \"$GH_TOKEN_ITEM\" (1Password Agent vault) and rerun, or \`gh auth login\`"
+    fi
+    GH_LOGIN_TOKEN=
+  fi
+fi
+
 # ---------- ssh key for $USER ----------
 info "ssh key"
 install -d -m 700 "$HOME/.ssh"
@@ -424,7 +480,15 @@ Host *
   AddKeysToAgent yes
 # <<< bootstrap.sh <<<"
 chmod 600 "$HOME/.ssh/config"
-todo "Add this host's key to GitHub: \`gh ssh-key add ~/.ssh/id_ed25519.pub --title $(hostname -s)\`  (\`$PUBKEY\`)"
+# the private key stays on this host; WITH_SSH_GITHUB=1 adds the public key to GitHub once
+SSH_KEY_TITLE="${TS_HOSTNAME:-$(hostname -s)}"
+if [[ $WITH_SSH_GITHUB == 1 ]] && has gh && env -u GH_TOKEN -u GITHUB_TOKEN gh auth status --hostname github.com >/dev/null 2>&1; then
+  if env -u GH_TOKEN -u GITHUB_TOKEN GH_HOST=github.com gh api user/keys --paginate --jq '.[].key' 2>/dev/null | grep -xF "$(awk '{print $1" "$2}' "$HOME/.ssh/id_ed25519.pub")" >/dev/null; then ok "ssh key already on GitHub"
+  elif env -u GH_TOKEN -u GITHUB_TOKEN GH_HOST=github.com gh ssh-key add "$HOME/.ssh/id_ed25519.pub" --title "$SSH_KEY_TITLE" --type authentication >/dev/null 2>&1; then ok "ssh key added to GitHub as $SSH_KEY_TITLE"
+  else warn "could not add the ssh key to GitHub (token needs admin:public_key)"; fi
+else
+  todo "Add this host's key to GitHub: \`gh ssh-key add ~/.ssh/id_ed25519.pub --title $SSH_KEY_TITLE\`  (\`$PUBKEY\`)"
+fi
 
 # ---------- git ----------
 info "git config"
