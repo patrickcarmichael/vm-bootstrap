@@ -128,7 +128,7 @@ if [[ $EUID -eq 0 && "$USER" != "$BOOTSTRAP_USER" ]]; then
   else curl -fsSL "${BOOTSTRAP_URL:-https://raw.githubusercontent.com/patrickcarmichael/vm-bootstrap/main/bootstrap.sh}" -o "$H/bootstrap.sh"; fi
   chown "$BOOTSTRAP_USER:$BOOTSTRAP_USER" "$H/bootstrap.sh"
   info "re-running as $BOOTSTRAP_USER"
-  exec sudo -u "$BOOTSTRAP_USER" -H --preserve-env=BOOTSTRAP_USER,GITHUB_USER,WITH_TAILSCALE,WITH_CLOUDFLARED,WITH_HERDR,WITH_AGENTS,WITH_ZSH,WITH_DOCKER,WITH_WRANGLER,WITH_UFW,WITH_SWAP,SWAP_GB,HOSTNAME_NEW,TZ_NEW,GIT_NAME,GIT_EMAIL,DOTFILES_REPO,TS_AUTHKEY,CF_TUNNEL_TOKEN,MOSHI_TOKEN,WITH_MOSHI,SSH_PORT \
+  exec sudo -u "$BOOTSTRAP_USER" -H --preserve-env=BOOTSTRAP_USER,GITHUB_USER,WITH_TAILSCALE,WITH_CLOUDFLARED,WITH_HERDR,WITH_AGENTS,WITH_ZSH,WITH_DOCKER,WITH_WRANGLER,WITH_UFW,WITH_SWAP,SWAP_GB,HOSTNAME_NEW,TZ_NEW,GIT_NAME,GIT_EMAIL,DOTFILES_REPO,TS_AUTHKEY,CF_TUNNEL_TOKEN,MOSHI_TOKEN,WITH_MOSHI,OP_CONNECT_URL,MOSHI_TOKEN_VAULT,MOSHI_TOKEN_ITEM,MOSHI_TOKEN_FIELD,SSH_PORT \
     bash "$H/bootstrap.sh"
 fi
 
@@ -328,7 +328,12 @@ if [[ $WITH_MOSHI == 1 ]]; then
     if moshi-hook status --json 2>/dev/null | grep -Eq '"paired": *true'; then
       ok "moshi-hook already paired"
     elif [[ -n $MOSHI_TOKEN ]] || { MOSHI_TOKEN=$(moshi_connect_token) && [[ -n $MOSHI_TOKEN ]]; }; then
-      moshi-hook pair --token "$MOSHI_TOKEN" --store file >/dev/null 2>&1 && ok "moshi-hook paired" || warn "moshi-hook pair failed (token used or expired? get a new one in Moshi > Settings > Integrations)"
+      if moshi-hook pair --token "$MOSHI_TOKEN" --store file >/dev/null 2>&1; then
+        ok "moshi-hook paired"
+      else
+        warn "moshi-hook pair failed (token used or expired? get a new one in Moshi > Settings > Integrations)"
+        todo 'Pair Moshi: the saved token was refused; put a new one in "Moshi pairing token" (1Password Agent vault) and rerun, or `moshi-hook pair --token <new token> --store file` then `moshi-hook service restart`'
+      fi
     else
       todo 'Pair Moshi: save the token as "Moshi pairing token" in the 1Password Agent vault and rerun (exe.dev), or `moshi-hook pair --token <Moshi > Settings > Integrations> --store file` then `moshi-hook service restart`'
     fi
