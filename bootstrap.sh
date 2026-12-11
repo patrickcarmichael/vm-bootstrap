@@ -282,7 +282,10 @@ fi
 if [[ $WITH_MOSHI == 1 ]]; then
   info "moshi-hook"
   # `systemctl --user` needs the user bus; cloud-init / sudo sessions may not have it.
-  [[ -z ${XDG_RUNTIME_DIR:-} && -d /run/user/$(id -u) ]] && export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+  if [[ -z ${XDG_RUNTIME_DIR:-} && -d /run/user/$(id -u) ]]; then
+    XDG_RUNTIME_DIR="/run/user/$(id -u)"
+    export XDG_RUNTIME_DIR
+  fi
   # the service is started below, after pairing, so skip the installer's own
   has moshi-hook || { curl -fsSL https://getmoshi.app/install.sh | MOSHI_HOOK_SKIP_SERVICE=1 sh >/dev/null && ok "moshi-hook installed" || warn "moshi-hook install failed"; }
   export PATH="$HOME/.local/bin:$PATH"; hash -r
